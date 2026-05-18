@@ -1,0 +1,10 @@
+[proxy]
+listen_host = "auto_lan"
+listen_port = 11434
+olala_base_url = "http://127.0.0.1:11434"
+sqlite_path = "data/proxy.db"
+request_preview_limit = 1048576
+app_title = "Olala Proxy Monitor"
+api_keys = ["sk-olala-change-me"]
+auth_enabled = true
+local_bypass = true

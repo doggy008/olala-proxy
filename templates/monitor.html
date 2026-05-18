@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>{{ title }}</title>
+    <link rel="stylesheet" href="{{ monitor_prefix }}/static/monitor.css" />
+  </head>
+  <body>
+    <main class="layout">
+      <section class="hero">
+        <div class="hero-copy">
+          <p class="eyebrow">Olala Proxy Monitor</p>
+          <h1>请求流水</h1>
+          <p class="subtle">监控所有经过代理的请求、字节量、耗时和响应内容。</p>
+        </div>
+        <div class="hero-actions">
+          <button id="refreshButton" class="refresh" type="button">刷新</button>
+        </div>
+      </section>
+      <div id="authNotice" class="auth-notice" hidden></div>
+
+      <section class="workspace">
+        <button id="sidebarExpandToggle" class="sidebar-expand-toggle" type="button" aria-expanded="true" title="展开侧栏">展开</button>
+        <aside id="sidebar" class="sidebar">
+          <button id="sidebarToggle" class="sidebar-toggle" type="button" aria-expanded="true">折叠</button>
+          <section class="panel filters">
+            <div class="panel-header">
+              <h2>筛选</h2>
+            </div>
+            <label>
+              路径
+              <input id="pathFilter" type="text" placeholder="/api/chat" />
+            </label>
+            <label>
+              状态码
+              <input id="statusFilter" type="number" placeholder="200" />
+            </label>
+            <button id="applyFilters">应用筛选</button>
+          </section>
+
+          <section class="panel sidebar-panel">
+            <div class="panel-header">
+              <h2>统计信息</h2>
+            </div>
+            <div class="stats" id="stats"></div>
+          </section>
+        </aside>
+
+        <div class="content">
+          <div class="panel">
+          <div class="panel-header">
+            <h2>请求列表</h2>
+            <div class="table-toolbar">
+              <span id="requestCount"></span>
+              <div class="pagination">
+                <button id="prevPage" type="button">上一页</button>
+                <button id="nextPage" type="button">下一页</button>
+              </div>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>时间</th>
+                  <th>来源 IP</th>
+                  <th>模型</th>
+                  <th>路径</th>
+                  <th>状态码</th>
+                  <th>耗时</th>
+                  <th>请求字节</th>
+                  <th>响应字节</th>
+                  <th>请求 Tokens</th>
+                  <th>响应 Tokens</th>
+                  <th>流式</th>
+                </tr>
+              </thead>
+              <tbody id="requestTable"></tbody>
+            </table>
+          </div>
+        </div>
+
+          <div class="panel details">
+            <div class="panel-header">
+              <h2>详情</h2>
+              <span id="detailTitle">选择一条请求</span>
+            </div>
+            <div id="requestDetail" class="detail-body empty">暂无选中请求</div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <div id="apiKeyModal" class="modal-backdrop" hidden>
+      <section class="modal" role="dialog" aria-modal="true" aria-labelledby="apiKeyModalTitle">
+        <h2 id="apiKeyModalTitle">输入 API Key</h2>
+        <p>监控接口需要 Bearer API Key。验证通过后会保存到当前浏览器。</p>
+        <input id="modalApiKeyInput" type="password" placeholder="sk-..." autocomplete="off" />
+        <div id="modalAuthError" class="modal-error" hidden></div>
+        <div class="modal-actions">
+          <button id="modalApiKeyConfirm" class="refresh" type="button">验证并进入</button>
+        </div>
+      </section>
+    </div>
+
+    <script>
+      const monitorPrefix = {{ monitor_prefix|tojson }};
+      const state = { selectedId: null, path: "", status: "", limit: 10, offset: 0, total: 0 };
+      let autoRefreshHandle = null;
+      const tokenStorageKey = "olala_proxy_api_key";
+      let apiKey = window.localStorage.getItem(tokenStorageKey) || "";
+
+      const modal = document.getElementById("apiKeyModal");
+      const modalApiKeyInput = document.getElementById("modalApiKeyInput");
+      const modalAuthError = document.getElementById("modalAuthError");
+      const sidebarToggle = document.getElementById("sidebarToggle");
+      const sidebarExpandToggle = document.getElementById("sidebarExpandToggle");
+
+      function authHeaders() {
+        return apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
+      }
+
+      function setAuthNotice(message, isError = false) {
+        const notice = document.getElementById("authNotice");
+        notice.hidden = !message;
+        notice.textContent = message || "";
+        notice.classList.toggle("error", isError);
+      }
+
+      function showApiKeyModal(message = "") {
+        modal.hidden = false;
+        modalAuthError.hidden = !message;
+        modalAuthError.textContent = message;
+        modalApiKeyInput.value = apiKey || "";
+        window.setTimeout(() => modalApiKeyInput.focus(), 0);
+      }
+
+      function hideApiKeyModal() {
+        modal.hidden = true;
+        modalAuthError.hidden = true;
+        modalAuthError.textContent = "";
+      }
+
+      async function apiFetch(url) {
+        const response = await fetch(url, { headers: authHeaders() });
+        if (response.status === 401) {
+          showApiKeyModal("API Key 无效或缺失。");
+          throw new Error("unauthorized");
+        }
+        if (!response.ok) {
+          setAuthNotice(`请求失败：HTTP ${response.status}`, true);
+          throw new Error(`HTTP ${response.status}`);
+        }
+        setAuthNotice("");
+        return response;
+      }
+
+      async function validateAndSaveApiKey(candidate) {
+        const previousKey = apiKey;
+        apiKey = candidate.trim();
+        if (!apiKey) {
+          apiKey = previousKey;
+          showApiKeyModal("请输入 API Key。");
+          return false;
+        }
+        const response = await fetch(`${monitorPrefix}/api/stats`, { headers: authHeaders() });
+        if (response.status === 401) {
+          apiKey = previousKey;
+          showApiKeyModal("API Key 验证失败。");
+          return false;
+        }
+        if (!response.ok) {
+          apiKey = previousKey;
+          showApiKeyModal(`验证失败：HTTP ${response.status}`);
+          return false;
+        }
+        window.localStorage.setItem(tokenStorageKey, apiKey);
+        hideApiKeyModal();
+        setAuthNotice("");
+        return true;
+      }
+
+      const formatBytes = (value) => {
+        const bytes = Number(value || 0);
+        if (bytes < 1024) return `${bytes} B`;
+        if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+        return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+      };
+
+      const formatDuration = (value) => `${Number(value || 0).toFixed(1)} ms`;
+      const formatToken = (value) => value == null ? "-" : Number(value).toLocaleString();
+      const formatStreamState = (item) => {
+        if (!item?.is_stream) return "no";
+        return item.finished_at ? "yes" : "进行中";
+      };
+      const formatStatus = (item) => item.status_code ?? (item.is_stream && !item.finished_at ? "进行中" : "-");
+
+      const formatTimestamp = (value) => {
+        if (!value) return "-";
+        const date = new Date(value);
+        if (Number.isNaN(date.getTime())) return value;
+        const pad = (part) => String(part).padStart(2, "0");
+        return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+      };
+
+      const escapeHtml = (value) =>
+        String(value ?? "")
+          .replaceAll("&", "&amp;")
+          .replaceAll("<", "&lt;")
+          .replaceAll(">", "&gt;");
+
+      function renderDetail(item) {
+        document.getElementById("detailTitle").textContent = `${item.method} ${item.path}`;
+        document.getElementById("requestDetail").classList.remove("empty");
+        document.getElementById("requestDetail").innerHTML = `
+          <div class="detail-grid">
+            <div><span>ID</span><strong>${item.id}</strong></div>
+            <div><span>Client IP</span><strong>${escapeHtml(item.client_host || "-")}</strong></div>
+            <div><span>Model</span><strong>${escapeHtml(item.model || "-")}</strong></div>
+            <div><span>Status</span><strong>${formatStatus(item)}</strong></div>
+            <div><span>Duration</span><strong>${item.duration_ms == null ? "-" : formatDuration(item.duration_ms)}</strong></div>
+            <div><span>Stream</span><strong>${formatStreamState(item)}</strong></div>
+            <div><span>Req Bytes</span><strong>${formatBytes(item.request_bytes)}</strong></div>
+            <div><span>Resp Bytes</span><strong>${formatBytes(item.response_bytes)}</strong></div>
+            <div><span>Total Tokens</span><strong>${formatToken(item.total_tokens)}</strong></div>
+            <div><span>Usage Source</span><strong>${escapeHtml(item.token_usage_source || "-")}</strong></div>
+            <div><span>开始时间</span><strong>${formatTimestamp(item.started_at)}</strong></div>
+            <div><span>完成时间</span><strong>${item.finished_at ? formatTimestamp(item.finished_at) : "流式返回中"}</strong></div>
+          </div>
+          <h3>Token Usage</h3>
+          <div class="detail-grid token-grid">
+            <div><span>Input</span><strong>${formatToken(item.input_tokens)}</strong></div>
+            <div><span>Cached Input</span><strong>${formatToken(item.cached_input_tokens)}</strong></div>
+            <div><span>Output</span><strong>${formatToken(item.output_tokens)}</strong></div>
+            <div><span>Reasoning</span><strong>${formatToken(item.reasoning_tokens)}</strong></div>
+            <div><span>Total</span><strong>${formatToken(item.total_tokens)}</strong></div>
+            <div><span>Source</span><strong>${escapeHtml(item.token_usage_source || "-")}</strong></div>
+          </div>
+          <h3>response.output_text.delta</h3>
+          <pre>${escapeHtml(item.output_text_delta || "")}</pre>
+          <h3>Request Headers</h3>
+          <pre>${escapeHtml(JSON.stringify(item.request_headers, null, 2))}</pre>
+          <h3>Request Body</h3>
+          <pre>${escapeHtml(item.request_body || "")}</pre>
+          <h3>Response Headers</h3>
+          <pre>${escapeHtml(JSON.stringify(item.response_headers, null, 2))}</pre>
+          <h3>Response Body</h3>
+          <pre>${escapeHtml(item.response_body || "")}</pre>
+          <h3>Error</h3>
+          <pre>${escapeHtml(item.error_text || "")}</pre>
+        `;
+        restartAutoRefresh(!item.finished_at);
+      }
+
+      async function loadStats() {
+        const response = await apiFetch(`${monitorPrefix}/api/stats`);
+        const stats = await response.json();
+        document.getElementById("stats").innerHTML = `
+          <article class="stat-card"><span>总请求数</span><strong>${stats.total_requests}</strong></article>
+          <article class="stat-card"><span>错误数</span><strong>${stats.error_requests}</strong></article>
+          <article class="stat-card"><span>平均耗时</span><strong>${formatDuration(stats.avg_duration_ms)}</strong></article>
+          <article class="stat-card"><span>入站字节</span><strong>${formatBytes(stats.total_request_bytes)}</strong></article>
+          <article class="stat-card"><span>出站字节</span><strong>${formatBytes(stats.total_response_bytes)}</strong></article>
+          <article class="stat-card"><span>输入 Tokens</span><strong>${formatToken(stats.total_input_tokens)}</strong></article>
+          <article class="stat-card"><span>输出 Tokens</span><strong>${formatToken(stats.total_output_tokens)}</strong></article>
+          <article class="stat-card"><span>推理 Tokens</span><strong>${formatToken(stats.total_reasoning_tokens)}</strong></article>
+          <article class="stat-card"><span>总 Tokens</span><strong>${formatToken(stats.total_tokens)}</strong></article>
+        `;
+      }
+
+      async function loadRequests() {
+        const params = new URLSearchParams();
+        params.set("limit", state.limit);
+        params.set("offset", state.offset);
+        if (state.path) params.set("path", state.path);
+        if (state.status) params.set("status_code", state.status);
+        const response = await apiFetch(`${monitorPrefix}/api/requests?${params.toString()}`);
+        const payload = await response.json();
+        state.total = payload.total;
+        const page = Math.floor(payload.offset / payload.limit) + 1;
+        const totalPages = Math.max(1, Math.ceil(payload.total / payload.limit));
+        document.getElementById("requestCount").textContent = `共 ${payload.total} 条，第 ${page}/${totalPages} 页`;
+        document.getElementById("prevPage").disabled = payload.offset === 0;
+        document.getElementById("nextPage").disabled = payload.offset + payload.limit >= payload.total;
+        const rows = payload.items
+          .map(
+            (item) => `
+              <tr data-id="${item.id}">
+                <td>${item.id}</td>
+                <td>${escapeHtml(formatTimestamp(item.started_at))}</td>
+                <td>${escapeHtml(item.client_host || "-")}</td>
+                <td>${escapeHtml(item.model || "-")}</td>
+                <td>${escapeHtml(item.path)}</td>
+                <td>${formatStatus(item)}</td>
+                <td>${item.duration_ms == null ? "-" : formatDuration(item.duration_ms)}</td>
+                <td>${formatBytes(item.request_bytes)}</td>
+                <td>${formatBytes(item.response_bytes)}</td>
+                <td>${formatToken(item.input_tokens)}</td>
+                <td>${formatToken(item.output_tokens)}</td>
+                <td>${formatStreamState(item)}</td>
+              </tr>
+            `
+          )
+          .join("");
+        document.getElementById("requestTable").innerHTML = rows || `<tr><td colspan="12" class="empty-row">暂无数据</td></tr>`;
+        document.querySelectorAll("#requestTable tr[data-id]").forEach((row) => {
+          row.addEventListener("click", () => loadDetail(row.dataset.id));
+        });
+      }
+
+      async function loadDetail(id) {
+        state.selectedId = id;
+        const response = await apiFetch(`${monitorPrefix}/api/requests/${id}`);
+        const item = await response.json();
+        renderDetail(item);
+      }
+
+      async function refreshVisibleData() {
+        try {
+          await Promise.all([loadStats(), loadRequests()]);
+          if (!state.selectedId) {
+            restartAutoRefresh(false);
+            return;
+          }
+
+          const response = await apiFetch(`${monitorPrefix}/api/requests/${state.selectedId}`);
+          if (!response.ok) {
+            restartAutoRefresh(false);
+            return;
+          }
+
+          const item = await response.json();
+          renderDetail(item);
+        } catch (error) {
+          restartAutoRefresh(false);
+        }
+      }
+
+      function restartAutoRefresh(enabled) {
+        if (autoRefreshHandle) {
+          clearInterval(autoRefreshHandle);
+          autoRefreshHandle = null;
+        }
+        if (enabled) {
+          autoRefreshHandle = window.setInterval(() => {
+            refreshVisibleData();
+          }, 1000);
+        }
+      }
+
+      document.getElementById("refreshButton").addEventListener("click", async () => {
+        await refreshVisibleData();
+      });
+
+      document.getElementById("modalApiKeyConfirm").addEventListener("click", async () => {
+        if (await validateAndSaveApiKey(modalApiKeyInput.value)) {
+          await refreshVisibleData();
+        }
+      });
+
+      modalApiKeyInput.addEventListener("keydown", async (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          if (await validateAndSaveApiKey(modalApiKeyInput.value)) {
+            await refreshVisibleData();
+          }
+        }
+      });
+
+      function setSidebarCollapsed(collapsed) {
+        document.body.classList.toggle("sidebar-collapsed", collapsed);
+        sidebarToggle.setAttribute("aria-expanded", String(!collapsed));
+        sidebarExpandToggle.setAttribute("aria-expanded", String(!collapsed));
+      }
+
+      sidebarToggle.addEventListener("click", () => setSidebarCollapsed(true));
+      sidebarExpandToggle.addEventListener("click", () => setSidebarCollapsed(false));
+
+      document.getElementById("applyFilters").addEventListener("click", async () => {
+        state.path = document.getElementById("pathFilter").value.trim();
+        state.status = document.getElementById("statusFilter").value.trim();
+        state.offset = 0;
+        await loadRequests();
+      });
+
+      document.getElementById("prevPage").addEventListener("click", async () => {
+        state.offset = Math.max(0, state.offset - state.limit);
+        await loadRequests();
+      });
+
+      document.getElementById("nextPage").addEventListener("click", async () => {
+        if (state.offset + state.limit < state.total) {
+          state.offset += state.limit;
+          await loadRequests();
+        }
+      });
+
+      window.addEventListener("beforeunload", () => restartAutoRefresh(false));
+
+      refreshVisibleData();
+    </script>
+  </body>
+</html>
